@@ -12,7 +12,7 @@ import java.io.FileOutputStream
 import java.io.RandomAccessFile
 import java.text.SimpleDateFormat
 import java.util.*
-import kotlin.math.abs
+import kotlin.math.sqrt
 
 class SoundRecorderService : Service() {
 
@@ -21,8 +21,12 @@ class SoundRecorderService : Service() {
     private var wakeLock: PowerManager.WakeLock? = null
 
     private val SAMPLE_RATE = 16000
-    private val SOUND_THRESHOLD = 1800
-    private val SILENCE_TIMEOUT_MS = 5000L
+    // Speech detection tuning
+    private val RMS_THRESHOLD = 900.0        // Lower = catches quieter talking (try 600–1500)
+    private val MIN_ZCR = 0.02               // Filters out low hums / AC / bass rumbles
+    private val MAX_ZCR = 0.30               // Filters out sharp hisses / claps / static
+    private val MIN_SPEECH_MS = 600L         // Must sound like speech for 0.6s to start saving
+    private val SILENCE_TIMEOUT_MS = 5000L   // Stop clip after 5s of no speech
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (!isServiceRunning) {
@@ -46,11 +50,35 @@ class SoundRecorderService : Service() {
         }
         val notification = NotificationCompat.Builder(this, channelId)
             .setContentTitle("Akelius-P Active")
-            .setContentText("Listening for audio above threshold")
+            .setContentText("Listening for speech")
             .setSmallIcon(android.R.drawable.ic_btn_speak_now)
             .setOngoing(true)
             .build()
         startForeground(1, notification)
+    }
+
+    private fun isLikelySpeech(buffer: ShortArray, length: Int): Boolean {
+        if (length <= 1) return false
+
+        var sumSquares = 0.0
+        var zeroCrossings = 0
+
+        for (i in 0 until length) {
+            val s = buffer[i].toDouble()
+            sumSquares += s * s
+            if (i > 0) {
+                val prev = buffer[i - 1]
+                val curr = buffer[i]
+                if ((prev >= 0 && curr < 0) || (prev < 0 && curr >= 0)) {
+                    zeroCrossings++
+                }
+            }
+        }
+
+        val rms = sqrt(sumSquares / length)
+        val zcr = zeroCrossings.toDouble() / length
+
+        return rms >= RMS_THRESHOLD && zcr in MIN_ZCR..MAX_ZCR
     }
 
     private fun startListeningLoop() {
@@ -60,7 +88,7 @@ class SoundRecorderService : Service() {
             AudioFormat.ENCODING_PCM_16BIT
         )
         val audioRecord = AudioRecord(
-            MediaRecorder.AudioSource.MIC,
+            MediaRecorder.AudioSource.VOICE_RECOGNITION,
             SAMPLE_RATE,
             AudioFormat.CHANNEL_IN_MONO,
             AudioFormat.ENCODING_PCM_16BIT,
@@ -74,27 +102,33 @@ class SoundRecorderService : Service() {
             var outputStream: FileOutputStream? = null
             var currentFile: File? = null
             var dataBytesWritten = 0L
-            var lastLoudTime = 0L
+            var lastSpeechTime = 0L
+            var speechStartTime = 0L
 
             while (isServiceRunning) {
                 val read = audioRecord.read(shortBuffer, 0, shortBuffer.size)
                 if (read <= 0) continue
 
-                var maxAmp = 0
-                for (i in 0 until read) {
-                    val v = abs(shortBuffer[i].toInt())
-                    if (v > maxAmp) maxAmp = v
-                }
-
                 val now = System.currentTimeMillis()
+                val speechDetected = isLikelySpeech(shortBuffer, read)
 
-                if (maxAmp >= SOUND_THRESHOLD) {
-                    lastLoudTime = now
-                    if (outputStream == null) {
+                if (speechDetected) {
+                    if (speechStartTime == 0L) {
+                        speechStartTime = now
+                    }
+                    lastSpeechTime = now
+
+                    // Start recording only after sustained speech
+                    if (outputStream == null && (now - speechStartTime) >= MIN_SPEECH_MS) {
                         currentFile = createNewWavFile()
                         outputStream = FileOutputStream(currentFile)
                         outputStream.write(ByteArray(44))
                         dataBytesWritten = 0L
+                    }
+                } else {
+                    // Reset speech start timer if silence happens before recording starts
+                    if (outputStream == null && (now - lastSpeechTime) > 300L) {
+                        speechStartTime = 0L
                     }
                 }
 
@@ -107,11 +141,12 @@ class SoundRecorderService : Service() {
                     outputStream.write(bytes)
                     dataBytesWritten += bytes.size
 
-                    if (now - lastLoudTime > SILENCE_TIMEOUT_MS) {
+                    if (now - lastSpeechTime > SILENCE_TIMEOUT_MS) {
                         outputStream.close()
                         currentFile?.let { writeWavHeader(it, dataBytesWritten) }
                         outputStream = null
                         currentFile = null
+                        speechStartTime = 0L
                     }
                 }
             }
@@ -130,7 +165,7 @@ class SoundRecorderService : Service() {
         )
         if (!dir.exists()) dir.mkdirs()
         val ts = SimpleDateFormat("yyyy-MM-dd_HH-mm-ss", Locale.getDefault()).format(Date())
-        return File(dir, "clip_$ts.wav")
+        return File(dir, "speech_$ts.wav")
     }
 
     private fun writeWavHeader(file: File, totalAudioLen: Long) {
